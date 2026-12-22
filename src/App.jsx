@@ -1,5 +1,7 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import seedDishes from './data/seedDishes'
+import { supabase } from './lib/supabaseClient'
+
 
 function formatPrice(price) {
   return `RM ${price.toFixed(2)}`
@@ -17,6 +19,38 @@ function App() {
   
   const [status, setStatus] = useState('')
 
+  const [user, setUser] = useState(null)
+
+  const [file, setFile] = useState(null)
+
+  useEffect(() => {
+    async function ensureSession() {
+      const { data } =
+        await supabase.auth.getSession()
+      if (data.session) return setUser(data.session.user)
+
+      const { data: anon, error } =
+        await supabase.auth.signInAnonymously()
+      if (!error) setUser(anon.user)
+    }
+    ensureSession()
+  }, [])
+
+  useEffect(() => {
+    async function loadDishes() {
+      const { data, error } = await supabase
+        .from('dishes')
+        .select()
+        .order('id', { ascending: false })
+
+      if (error) return setStatus('Could not load the menu.')
+      setDishes(data)
+    }
+
+    loadDishes()
+  }, [])
+
+  
 
   function handleChange(event) {
     const { name, value } = event.target
@@ -24,7 +58,7 @@ function App() {
     setForm({...form, [name]: value,})
   }
 
-  function handleSubmit(event) {
+  async function handleSubmit(event) {
     event.preventDefault()
 
     if (!form.name.trim() || !form.price) 
@@ -33,19 +67,82 @@ function App() {
       return
     }
 
-    const newDish = 
+    if (!file || !user)
     {
-      id: Date.now(),
-      name: form.name.trim(),
-      price: Number(form.price),
-      category: form.category.trim() || 'Kitchen special',
-      description: form.description.trim() || 'A new dish waiting for its first photo.',
+      setStatus('Choose a photo and wait for your session to load.')
+      return
     }
 
-    setDishes([newDish, ...dishes])
+    const path = `${user.id}/${Date.now()}-${file.name}`
+
+    const { error: uploadError } = await supabase.storage
+      .from('dish-photos')
+      .upload(path, file, { cacheControl: '0' })
+
+    if (uploadError)
+    {
+      setStatus('Upload failed.')
+      return
+    }
+
+    const { data: urlData } = supabase.storage
+      .from('dish-photos')
+      .getPublicUrl(path)
+
+    const publicUrl = urlData.publicUrl
+
+    const { data: savedDish, error: insertError } = await supabase
+      .from('dishes')
+      .insert({
+        name: form.name.trim(),
+        price: Number(form.price),
+        category: form.category.trim() || 'Kitchen special',
+        description: form.description.trim() || 'A new dish waiting for its first photo.',
+        image_url: publicUrl,
+        image_path: path,
+      })
+      .select()
+      .single()
+
+    if (insertError) {
+      setStatus('The photo uploaded, but the dish was not saved.')
+      return
+    }
+
+    setDishes([savedDish, ...dishes])
     setForm({ name: '', price: '', category: '', description: '' })
-    setStatus(`${newDish.name} is now on the menu.`)
+    setFile(null)
+    setStatus(`${savedDish.name} is now on the menu.`)
   }
+
+  async function handleReplacePhoto(dish, newFile) {
+    if (!newFile) return
+    if (!dish.image_path) return setStatus('Only dishes added with a photo can be replaced.')
+
+    const { error } = await supabase.storage
+      .from('dish-photos')
+      .upload(dish.image_path, newFile, { cacheControl: '0', upsert: true })
+
+    if (error) return setStatus('Could not replace the photo.')
+    setStatus(`${dish.name} has a new photo. Hard refresh to see it.`)
+  }
+
+  async function handleDeleteDish(dish) {
+    const { error: rowError } = await supabase
+      .from('dishes').delete().eq('id', dish.id)
+
+    if (rowError) return setStatus('Dish was not removed.')
+
+    const { error: fileError } = await supabase.storage
+      .from('dish-photos').remove([dish.image_path])
+
+    setDishes(dishes.filter((item) => item.id !== dish.id))
+    setStatus(fileError
+      ? 'Dish removed. The photo needs cleanup.'
+      : `${dish.name} was removed.`)
+  }
+
+
 
   return (
     <main>
@@ -80,10 +177,17 @@ function App() {
           <div className="dish-grid">
             {dishes.map((dish) => (
               <article className="dish-card" key={dish.id}>
-                <div className="photo-space" role="img" aria-label={`No photo yet for ${dish.name}`}>
-                  <span>No photo yet</span>
-                  <b>{dish.name.slice(0, 1)}</b>
-                </div>
+                {dish.image_url ? (
+                  <img
+                    src={dish.image_url}
+                    alt={dish.name}
+                  />
+                ) : (
+                  <div className="photo-space" role="img" aria-label={`No photo yet for ${dish.name}`}>
+                    <span>No photo yet</span>
+                    <b>{dish.name.slice(0, 1)}</b>
+                  </div>
+                )}
 
                 <div className="dish-details">
                   <p>{dish.category}</p>
@@ -91,6 +195,17 @@ function App() {
                   <span>{formatPrice(dish.price)}</span>
                   <small>{dish.description}</small>
                 </div>
+
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={(event) =>
+                    handleReplacePhoto(dish, event.target.files[0])}
+                />
+                <button type="button" onClick={() => handleDeleteDish(dish)}>
+                  Remove dish
+                </button>
+
               </article>
             ))}
           </div>
@@ -140,6 +255,15 @@ function App() {
               onChange={handleChange}
               placeholder="Tell the customer what makes it much good."
             />
+
+            <label htmlFor="description">Put the delicious image</label>
+            <input
+              type="file"
+              accept="image/*"
+              onChange={(event) =>
+                setFile(event.target.files[0])}
+            />
+
 
             <button type="submit">Put it on the menu</button>
             <p className="form-status" aria-live="polite">{status}</p>
